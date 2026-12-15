@@ -1,0 +1,313 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasRole(expectedRole) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && profile().role == expectedRole
+        && profile().isActive == true;
+    }
+
+    function isAdmin() {
+      return hasRole('admin');
+    }
+
+    function isTeacher() {
+      return hasRole('teacher');
+    }
+
+    function parentOwns(studentId) {
+      return hasRole('parent')
+        && profile().childIds is list
+        && profile().childIds.hasAny([studentId]);
+    }
+
+    function teacherOwnsClass(classId) {
+      return isTeacher()
+        && get(/databases/$(database)/documents/classes/$(classId))
+          .data.teacherIds.hasAny([request.auth.uid]);
+    }
+
+    function teacherOwnsStudent(studentId, classId) {
+      return teacherOwnsClass(classId)
+        && get(/databases/$(database)/documents/classes/$(classId))
+          .data.studentIds.hasAny([studentId]);
+    }
+
+    function teacherOwnsClassSubject(classId, subjectId) {
+      return teacherOwnsClass(classId)
+        && get(/databases/$(database)/documents/teachingAssignments/$(classId + '_' + subjectId + '_' + request.auth.uid))
+          .data.teacherId == request.auth.uid;
+    }
+
+    function teacherOwnsStudentSubject(studentId, classId, subjectId) {
+      return teacherOwnsClassSubject(classId, subjectId)
+        && get(/databases/$(database)/documents/classes/$(classId))
+          .data.studentIds.hasAny([studentId]);
+    }
+
+    function validGrade(data) {
+      return data.score is number
+        && data.maxScore is number
+        && data.weight is number
+        && data.score >= 0
+        && data.maxScore > 0
+        && data.score <= data.maxScore
+        && data.weight > 0
+        && data.weight <= 1;
+    }
+
+    function validAttendance(data) {
+      return data.status in ['present', 'absent', 'late', 'excused'];
+    }
+
+    function validRemark(data) {
+      return data.content is string
+        && data.content.size() > 0
+        && data.type in ['academic', 'behavior'];
+    }
+
+    function validStudentEvent(data) {
+      return data.studentId is string
+        && data.classId is string
+        && data.subjectId is string
+        && data.title is string
+        && data.startsAt is timestamp
+        && data.type in ['classSession', 'exam', 'deadline'];
+    }
+
+    function validStudentGoal(data) {
+      return data.studentId is string
+        && data.title is string
+        && data.title.size() > 0
+        && data.metric in ['termAverage', 'attendance']
+        && data.target is number
+        && data.target > 0
+        && data.target <= 100;
+    }
+
+    function teacherCanReadStudentProfile(userId) {
+      return isTeacher()
+        && exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.role == 'student'
+        && get(/databases/$(database)/documents/users/$(userId)).data.classIds is list
+        && profile().classIds is list
+        && get(/databases/$(database)/documents/users/$(userId))
+          .data.classIds.hasAny(profile().classIds);
+    }
+
+    function teacherCanPostAnnouncement(data) {
+      return hasRole('teacher')
+        && data.authorId == request.auth.uid
+        && data.classIds is list
+        && data.classIds.size() > 0
+        && data.classIds.hasOnly(profile().classIds);
+    }
+
+    function canViewStudent(studentId, classId) {
+      return isAdmin()
+        || teacherOwnsClass(classId)
+        || (hasRole('student') && request.auth.uid == studentId)
+        || parentOwns(studentId);
+    }
+
+    function canReadClass(classData) {
+      return isAdmin()
+        || (isTeacher() && classData.teacherIds.hasAny([request.auth.uid]))
+        || (hasRole('student') && classData.studentIds.hasAny([request.auth.uid]))
+        || (hasRole('parent')
+          && classData.studentIds.hasAny(profile().childIds));
+    }
+
+    match /users/{userId} {
+      allow read: if signedIn()
+        && (request.auth.uid == userId
+          || isAdmin()
+          || (hasRole('parent') && profile().childIds.hasAny([userId]))
+          || teacherCanReadStudentProfile(userId));
+      allow create, update, delete: if isAdmin();
+
+      match /devices/{deviceId} {
+        allow read, write: if signedIn()
+          && (request.auth.uid == userId || isAdmin());
+      }
+    }
+
+    match /classes/{classId} {
+      allow read: if signedIn() && canReadClass(resource.data);
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /subjects/{subjectId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /terms/{termId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /teachingAssignments/{assignmentId} {
+      allow read: if isAdmin()
+        || (isTeacher() && resource.data.teacherId == request.auth.uid);
+      allow write: if isAdmin();
+    }
+
+    match /enrollments/{enrollmentId} {
+      allow read: if canViewStudent(
+        resource.data.studentId,
+        resource.data.classId
+      );
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /grades/{gradeId} {
+      allow read: if canViewStudent(
+        resource.data.studentId,
+        resource.data.classId
+      );
+      allow create: if validGrade(request.resource.data)
+        && (isAdmin() || teacherOwnsStudentSubject(
+          request.resource.data.studentId,
+          request.resource.data.classId,
+          request.resource.data.subjectId
+        ));
+      allow update: if validGrade(request.resource.data)
+        && (isAdmin() || (teacherOwnsStudentSubject(
+            resource.data.studentId,
+            resource.data.classId,
+            resource.data.subjectId
+          )
+          && teacherOwnsStudentSubject(
+            request.resource.data.studentId,
+            request.resource.data.classId,
+            request.resource.data.subjectId
+          )));
+      allow delete: if isAdmin()
+        || teacherOwnsStudentSubject(
+          resource.data.studentId,
+          resource.data.classId,
+          resource.data.subjectId
+        );
+    }
+
+    match /attendance/{recordId} {
+      allow read: if canViewStudent(
+        resource.data.studentId,
+        resource.data.classId
+      );
+      allow create: if validAttendance(request.resource.data)
+        && (isAdmin() || teacherOwnsStudent(
+          request.resource.data.studentId,
+          request.resource.data.classId
+        ));
+      allow update: if validAttendance(request.resource.data)
+        && (isAdmin()
+          || (teacherOwnsStudent(resource.data.studentId, resource.data.classId)
+          && teacherOwnsStudent(
+            request.resource.data.studentId,
+            request.resource.data.classId
+          )));
+      allow delete: if isAdmin()
+        || teacherOwnsStudent(resource.data.studentId, resource.data.classId);
+    }
+
+    match /remarks/{remarkId} {
+      allow read: if canViewStudent(
+        resource.data.studentId,
+        resource.data.classId
+      );
+      allow create: if validRemark(request.resource.data)
+        && (isAdmin() || teacherOwnsStudent(
+          request.resource.data.studentId,
+          request.resource.data.classId
+        ));
+      allow update: if validRemark(request.resource.data)
+        && (isAdmin()
+          || (teacherOwnsStudent(resource.data.studentId, resource.data.classId)
+          && teacherOwnsStudent(
+            request.resource.data.studentId,
+            request.resource.data.classId
+          )));
+      allow delete: if isAdmin()
+        || teacherOwnsStudent(resource.data.studentId, resource.data.classId);
+    }
+
+    match /studentEvents/{eventId} {
+      allow read: if canViewStudent(
+        resource.data.studentId,
+        resource.data.classId
+      );
+      allow create: if validStudentEvent(request.resource.data)
+        && (isAdmin() || teacherOwnsStudent(
+          request.resource.data.studentId,
+          request.resource.data.classId
+        ));
+      allow update: if validStudentEvent(request.resource.data)
+        && (isAdmin()
+          || (teacherOwnsStudent(resource.data.studentId, resource.data.classId)
+          && teacherOwnsStudent(
+            request.resource.data.studentId,
+            request.resource.data.classId
+          )));
+      allow delete: if isAdmin()
+        || teacherOwnsStudent(resource.data.studentId, resource.data.classId);
+    }
+
+    match /studentGoals/{goalId} {
+      allow read: if isAdmin()
+        || (hasRole('student')
+          && resource.data.studentId == request.auth.uid)
+        || parentOwns(resource.data.studentId);
+      allow create: if validStudentGoal(request.resource.data)
+        && hasRole('student')
+        && request.resource.data.studentId == request.auth.uid;
+      allow update: if validStudentGoal(request.resource.data)
+        && hasRole('student')
+        && resource.data.studentId == request.auth.uid
+        && request.resource.data.studentId == request.auth.uid;
+      allow delete: if hasRole('student')
+        && resource.data.studentId == request.auth.uid;
+    }
+
+    match /announcements/{announcementId} {
+      allow read: if signedIn()
+        && (isAdmin()
+          || (hasRole(profile().role)
+            && resource.data.roles.hasAny([profile().role])
+            && (resource.data.classIds.size() == 0
+              || resource.data.classIds.hasAny(profile().classIds))));
+      allow create: if isAdmin()
+        || teacherCanPostAnnouncement(request.resource.data);
+      allow update: if isAdmin()
+        || (resource.data.authorId == request.auth.uid
+          && teacherCanPostAnnouncement(request.resource.data));
+      allow delete: if isAdmin()
+        || (isTeacher() && resource.data.authorId == request.auth.uid);
+    }
+
+    match /notifications/{notificationId} {
+      allow read: if signedIn()
+        && hasRole(profile().role)
+        && resource.data.userId == request.auth.uid;
+      allow create, delete: if isAdmin();
+      allow update: if signedIn()
+        && hasRole(profile().role)
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.isRead is bool
+        && request.resource.data.diff(resource.data)
+          .affectedKeys().hasOnly(['isRead']);
+    }
+  }
+}
